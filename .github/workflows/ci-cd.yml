@@ -1,0 +1,107 @@
+name: CI/CD Pipeline
+
+# ─── TRIGGER ───────────────────────────────────────────────
+# When does this workflow run?
+on:
+  push:
+    branches: [main, develop]   # on every push to these branches
+  pull_request:
+    branches: [main]            # on every PR targeting main
+
+# ─── ENVIRONMENT VARIABLES ─────────────────────────────────
+env:
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/todo-api
+
+# ─── JOBS ──────────────────────────────────────────────────
+jobs:
+
+  # ══════════════════════════════════════════
+  # JOB 1: Run Tests
+  # Runs on: every push and PR
+  # ══════════════════════════════════════════
+  test:
+    name: 🧪 Test
+    runs-on: ubuntu-latest      # GitHub-hosted runner (free)
+
+    steps:
+      # Step 1: Download your code onto the runner
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Step 2: Install Node.js (with npm cache for speed)
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      # Step 3: Install dependencies
+      - name: Install dependencies
+        run: npm ci               # ci = clean install (faster, uses lockfile)
+
+      # Step 4: Run tests with coverage
+      - name: Run tests
+        run: npm test
+
+      # Step 5: Save coverage report as artifact
+      # (viewable in GitHub Actions UI)
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage/
+          retention-days: 7
+
+  # ══════════════════════════════════════════
+  # JOB 2: Build & Push Docker Image
+  # Runs on: push to main or develop ONLY
+  # Waits for: test job to pass
+  # ══════════════════════════════════════════
+  docker:
+    name: 🐳 Build & Push
+    runs-on: ubuntu-latest
+    needs: test                          # ← Only runs if test job passes
+    if: github.event_name == 'push'      # ← Skip on pull_request events
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Automatically generate smart image tags
+      # develop → :staging + :sha-xxxxxxx
+      # main    → :latest  + :sha-xxxxxxx
+      - name: Generate image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=staging,enable=${{ github.ref == 'refs/heads/develop' }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,prefix=sha-
+
+      # Enable advanced build features (multi-platform, caching)
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Login using secrets (never hardcode credentials!)
+      - name: Login to DockerHub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Build the image and push to DockerHub
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha         # ← Reuse cached layers (faster builds)
+          cache-to: type=gha,mode=max
+
+      # Print a summary in the Actions UI
+      - name: Print image digest
+        run: echo "✅ Image pushed → ${{ steps.meta.outputs.tags }}"
